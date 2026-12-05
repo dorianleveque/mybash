@@ -305,10 +305,6 @@ lint() { _run_in_project lint; }
 tu() { _run_in_project test; }
 
 # Git
-alias push="lint && tu && git push -f"
-alias clean="git branch --merged | egrep -v '(^\\*|main|master|develop)' | xargs git branch -d"
-alias gprunesquashmerged='git checkout -q develop && git for-each-ref refs/heads/ "--format=%(refname:short)" | while read branch; do mergeBase=$(git merge-base develop $branch) && [[ $(git cherry develop $(git commit-tree $(git rev-parse "$branch^{tree}") -p $mergeBase -m _)) == "-"* ]] && git branch -D $branch; done'
-
 rebase-on() {
   git checkout "$1" && git pull -r && git checkout - && git rebase "$1"
 }
@@ -384,4 +380,87 @@ git-clean-pruned() {
       echo "The '$local_branch' branch has not been deleted locally."
     fi
   done
+}
+
+git-cleanup() {
+  # Colors (disabled if the output is not a terminal)
+  local blue="" green="" yellow="" red="" dim="" reset=""
+  if [[ -t 1 ]]; then
+    blue=$'\033[34m'; green=$'\033[32m'; yellow=$'\033[33m'
+    red=$'\033[31m'; dim=$'\033[2m'; reset=$'\033[0m'
+  fi
+
+  local info="${blue}ℹ${reset}" ok="${green}✔${reset}" warn="${yellow}⚠${reset}" err="${red}✖${reset}"
+
+  # Prior checking
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "$err This folder is not a git repository."
+    return 1
+  fi
+
+  # Retrieve the default branch from the server
+  local default_branch
+  default_branch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+  if [[ -z "$default_branch" ]]; then
+    git remote set-head origin --auto >/dev/null 2>&1
+    default_branch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+  fi
+  if [[ -z "$default_branch" ]]; then
+    echo "$err Cannot determine the default branch of the server."
+    return 1
+  fi
+
+  # Synchronization with the server
+  echo "📡 Synchronization with the server..."
+  if ! LC_ALL=C git fetch --prune --quiet >/dev/null 2>&1; then
+    echo "$err Failure of the fetch. Check the network connection and the rights of the folder."
+    return 1
+  fi
+
+  # Local branches whose upstream has disappeared from the server
+  local gone=() branch
+  while IFS= read -r branch; do
+    [[ -n "$branch" ]] && gone+=("$branch")
+  done < <(
+    git for-each-ref --format '%(refname:short) %(upstream:track)' refs/heads \
+      | awk '$2 == "[gone]" {print $1}'
+  )
+
+  if [[ ${#gone[@]} -eq 0 ]]; then
+    echo "✨ It's clean !"
+    return 0
+  fi
+
+  # If the current branch is to be removed, the default branch is first switched to
+  local current
+  current=$(git symbolic-ref --short HEAD 2>/dev/null)
+  for branch in "${gone[@]}"; do
+    if [[ "$branch" == "$current" ]]; then
+      echo "$info The current branch '$current' must be removed, switched to '$default_branch'..."
+      if ! git switch --quiet "$default_branch" >/dev/null 2>&1; then
+        echo "$err Unable to switch to '$default_branch' (uncommitted changes ?)."
+        return 1
+      fi
+      break
+    fi
+  done
+
+  # Cleanup
+  echo "🧹 It's time to clean !"
+  local deleted=0 failed=0 sha
+  for branch in "${gone[@]}"; do
+    sha=$(git rev-parse --short "refs/heads/$branch" 2>/dev/null)
+    if git branch -D "$branch" >/dev/null 2>&1; then
+      echo "🔥 Burnt : ${branch} ${dim}(was ${sha})${reset}"
+      ((deleted++))
+    else
+      echo "$warn Failure: ${branch} ${dim}(used in another worktree ?)${reset}"
+      ((failed++))
+    fi
+  done
+
+  # Summary
+  echo
+  echo "$info ${deleted} branch(es) deleted$([[ $failed -gt 0 ]] && echo ", ${failed} failed branch(es)")."
+  [[ $failed -eq 0 ]]
 }
